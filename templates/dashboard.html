@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Quant Analysis Dashboard</title>
+    <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+    <style>
+        :root { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif; background:#0b0f14; color:#e6edf3; }
+        body { margin:0; padding:24px; }
+        h1 { margin-top:0; }
+        .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(220px,1fr)); gap:12px; margin-bottom:16px; }
+        .card { background:#0f172a; border:1px solid #1e293b; border-radius:12px; padding:12px; }
+        .label { color:#94a3b8; font-size:13px; text-transform:uppercase; letter-spacing:0.5px; }
+        .value { font-size:22px; font-weight:700; }
+        .chart { background:#0f172a; border:1px solid #1e293b; border-radius:12px; padding:12px; margin-bottom:18px; }
+        #status { color:#f97316; margin-bottom:8px; }
+        a { color:#38bdf8; }
+    </style>
+</head>
+<body>
+    <h1>Quant Analysis Dashboard</h1>
+    <div id="status"></div>
+
+    <div class="grid">
+        <div class="card">
+            <div class="label">Latest Close</div>
+            <div class="value" id="latestPrice">–</div>
+        </div>
+        <div class="card">
+            <div class="label">Z-Score</div>
+            <div class="value" id="zScore">–</div>
+        </div>
+        <div class="card">
+            <div class="label">Signal</div>
+            <div class="value" id="signal">–</div>
+        </div>
+        <div class="card">
+            <div class="label">Alert (Z-Score)</div>
+            <div style="display:flex; gap:4px; margin-top:4px; align-items:center;">
+                <input id="alertThreshold" type="number" step="0.1" value="2" style="flex:1; padding:4px 6px; border-radius:6px; border:1px solid #334155; background:#020617; color:#e5e7eb;">
+                <button id="saveAlert" style="padding:6px 10px; border-radius:6px; border:none; background:#22c55e; color:#020617; font-weight:600; cursor:pointer;">Save</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="chart">
+        <h3 style="margin:0 0 8px 0">Price (Candles)</h3>
+        <div id="priceChart" style="width:100%; height:420px;"></div>
+    </div>
+
+    <div class="chart">
+        <h3 style="margin:0 0 8px 0">Volume</h3>
+        <div id="volumeChart" style="width:100%; height:220px;"></div>
+    </div>
+
+    <div class="chart">
+        <h3 style="margin:0 0 8px 0">Spread</h3>
+        <div id="spreadChart" style="width:100%; height:320px;"></div>
+    </div>
+
+    <div class="chart">
+        <h3 style="margin:0 0 8px 0">Z-Score</h3>
+        <div id="zscoreChart" style="width:100%; height:320px;"></div>
+    </div>
+
+    <div class="chart">
+        <h3 style="margin:0 0 8px 0">Analytics Snapshot (latest points)</h3>
+        <div style="overflow:auto; max-height:260px;">
+            <table id="statsTable" style="width:100%; border-collapse:collapse; font-size:12px;">
+                <thead>
+                    <tr>
+                        <th style="border-bottom:1px solid #1e293b; padding:4px;">Time</th>
+                        <th style="border-bottom:1px solid #1e293b; padding:4px;">Z</th>
+                        <th style="border-bottom:1px solid #1e293b; padding:4px;">Spread</th>
+                        <th style="border-bottom:1px solid #1e293b; padding:4px;">Hedge</th>
+                        <th style="border-bottom:1px solid #1e293b; padding:4px;">Corr</th>
+                        <th style="border-bottom:1px solid #1e293b; padding:4px;">Signal</th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+        </div>
+    </div>
+    <div class="chart">
+        <h3 style="margin:0 0 8px 0">Alerts & Export</h3>
+        <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+            <button id="downloadOhlcv" style="padding:6px 10px; border-radius:6px; border:none; background:#3b82f6; color:#020617; font-weight:600; cursor:pointer;">Download OHLCV CSV</button>
+            <button id="downloadAnalytics" style="padding:6px 10px; border-radius:6px; border:none; background:#06b6d4; color:#020617; font-weight:600; cursor:pointer;">Download Analytics CSV</button>
+        </div>
+        <div id="alertList" style="font-size:13px; color:#e5e7eb; max-height:160px; overflow:auto;"></div>
+    </div>
+
+    <script>
+        const statusEl = document.getElementById('status');
+        const latestPriceEl = document.getElementById('latestPrice');
+        const zScoreEl = document.getElementById('zScore');
+        const signalEl = document.getElementById('signal');
+        const alertThresholdEl = document.getElementById('alertThreshold');
+        const saveAlertBtn = document.getElementById('saveAlert');
+        const alertListEl = document.getElementById('alertList');
+        let lastAlertTs = null;
+        const statsTableBody = document.querySelector('#statsTable tbody');
+
+        function showStatus(msg, isError = false) {
+            statusEl.textContent = msg || '';
+            statusEl.style.color = isError ? '#f97316' : '#10b981';
+        }
+
+        async function loadPriceAndVolume(symbol = 'BTCUSDT') {
+            try {
+                const res = await fetch(`/api/ohlcv?symbol=${symbol}&limit=300`);
+                const data = await res.json();
+                if (!Array.isArray(data) || data.length === 0) {
+                    showStatus('No OHLCV data found. Run import/aggregate scripts first.', true);
+                    Plotly.purge('priceChart');
+                    Plotly.purge('volumeChart');
+                    return;
+                }
+
+                const x = data.map(b => b.timestamp);
+                const open = data.map(b => b.open);
+                const high = data.map(b => b.high);
+                const low = data.map(b => b.low);
+                const close = data.map(b => b.close);
+                const volume = data.map(b => b.volume || 0);
+
+                latestPriceEl.textContent = close[close.length - 1]?.toFixed(2);
+
+                const candle = {
+                    x, open, high, low, close,
+                    type: 'candlestick',
+                    name: `${symbol} 1m`
+                };
+
+                const priceLayout = {
+                    margin: {l:50, r:20, t:10, b:40},
+                    // Date axis with readable ticks (HH:MM) and limited count
+                    xaxis: {
+                        title: 'Time',
+                        type: 'date',
+                        tickformat: '%H:%M',
+                        tickmode: 'auto',
+                        nticks: 8,
+                        tickangle: 0
+                    },
+                    yaxis: {title: 'Price (USD)'},
+                    paper_bgcolor: '#0f172a',
+                    plot_bgcolor: '#0f172a',
+                    font: {color: '#e6edf3'}
+                };
+
+                Plotly.newPlot('priceChart', [candle], priceLayout, {displaylogo:false, responsive:true});
+
+                const volumeTrace = {
+                    x,
+                    y: volume,
+                    type: 'bar',
+                    marker: {color: '#38bdf8'},
+                    name: 'Volume'
+                };
+
+                const volLayout = {
+                    margin: {l:50, r:20, t:10, b:40},
+                    xaxis: {title: 'Time'},
+                    yaxis: {title: 'Volume'},
+                    paper_bgcolor: '#0f172a',
+                    plot_bgcolor: '#0f172a',
+                    font: {color: '#e6edf3'}
+                };
+
+                Plotly.newPlot('volumeChart', [volumeTrace], volLayout, {displaylogo:false, responsive:true});
+                showStatus('Charts refreshed');
+            } catch (err) {
+                console.error(err);
+                showStatus('Error loading OHLCV data', true);
+            }
+        }
+
+        async function loadAnalytics(pair = 'BTCUSDT_ETHUSDT') {
+            try {
+                const res = await fetch(`/api/analytics?pair=${pair}&limit=400`);
+                if (!res.ok) {
+                    throw new Error(`API ${res.status}`);
+                }
+                const rows = await res.json();
+                if (!Array.isArray(rows) || rows.length === 0) {
+                    showStatus('No analytics data found. Run analytics_engine.py.', true);
+                    Plotly.purge('spreadChart');
+                    Plotly.purge('zscoreChart');
+                    return;
+                }
+
+                const num = v => {
+                    const n = Number(v);
+                    return Number.isFinite(n) ? n : null;
+                };
+
+                const ts = rows.map(r => r.timestamp || r.computed_at);
+                const spreadRaw = rows.map(r => num(r.current_spread ?? r.spread));
+                const zScoresRaw = rows.map(r => num(r.z_score));
+
+                // Drop points with nulls so Plotly doesn't draw gaps/zeros
+                const spread = [];
+                const spreadTs = [];
+                spreadRaw.forEach((v, i) => {
+                    if (v !== null) {
+                        spread.push(v);
+                        spreadTs.push(ts[i]);
+                    }
+                });
+
+                const zScores = [];
+                const zTs = [];
+                zScoresRaw.forEach((v, i) => {
+                    if (v !== null) {
+                        zScores.push(v);
+                        zTs.push(ts[i]);
+                    }
+                });
+
+                const latest = rows[rows.length - 1] || {};
+                const latestZ = num(latest.z_score);
+                zScoreEl.textContent = Number.isFinite(latestZ) ? latestZ.toFixed(2) : '–';
+                signalEl.textContent = latest.signal || 'NEUTRAL';
+
+                // Dynamic y-axis range to avoid a single huge spike flattening everything
+                let yRange = null;
+                if (spread.length > 0) {
+                    const sorted = [...spread].sort((a,b) => a-b);
+                    const p5 = sorted[Math.floor(0.05 * (sorted.length-1))];
+                    const p95 = sorted[Math.floor(0.95 * (sorted.length-1))];
+                    const span = p95 - p5;
+                    const globalMax = sorted[sorted.length-1];
+                    // If there's a very large outlier, focus y-axis on 5–95% range
+                    if (globalMax > p95 * 3 && span > 0) {
+                        yRange = [p5 - span*0.1, p95 + span*0.1];
+                    }
+                }
+
+                const spreadTrace = { x: spreadTs, y: spread, mode: 'lines', name: 'Spread', line:{color:'#38bdf8'} };
+                const spreadLayout = {
+                    margin: {l:50, r:20, t:10, b:40},
+                    xaxis: {
+                        title: 'Time',
+                        type: 'date',
+                        tickformat: '%H:%M',
+                        tickmode: 'auto',
+                        nticks: 8
+                    },
+                    yaxis: Object.assign(
+                        {title: 'Spread'},
+                        yRange ? {range: yRange} : {}
+                    ),
+                    paper_bgcolor: '#0f172a',
+                    plot_bgcolor: '#0f172a',
+                    font: {color: '#e6edf3'}
+                };
+                Plotly.newPlot('spreadChart', [spreadTrace], spreadLayout, {displaylogo:false, responsive:true});
+
+                const zTrace = { x: zTs, y: zScores, mode: 'lines', name: 'Z-Score', line:{color:'#22c55e'} };
+                const upper = { x: zTs, y: zTs.map(()=>2), mode:'lines', name:'Upper 2σ', line:{color:'#f97316', dash:'dot'} };
+                const lower = { x: zTs, y: zTs.map(()=>-2), mode:'lines', name:'Lower -2σ', line:{color:'#f97316', dash:'dot'} };
+
+                const zLayout = {
+                    margin: {l:50, r:20, t:10, b:40},
+                    xaxis: {
+                        title: 'Time',
+                        type: 'date',
+                        tickformat: '%H:%M',
+                        tickmode: 'auto',
+                        nticks: 8
+                    },
+                    yaxis: {title: 'Z-Score'},
+                    paper_bgcolor: '#0f172a',
+                    plot_bgcolor: '#0f172a',
+                    font: {color: '#e6edf3'}
+                };
+                Plotly.newPlot('zscoreChart', [zTrace, upper, lower], zLayout, {displaylogo:false, responsive:true});
+
+                // Popup trigger when Z exceeds threshold, only once per new timestamp
+                const th = Number(alertThresholdEl.value || 2);
+                const tsLatest = (latest.timestamp || latest.computed_at || '').toString();
+                if (Number.isFinite(latestZ) && latestZ > th && tsLatest && tsLatest !== lastAlertTs) {
+                    lastAlertTs = tsLatest;
+                    alert(`Alert: Z-Score ${latestZ.toFixed(2)} > ${th}`);
+                }
+
+                // Fill stats table with recent analytics
+                const recent = rows.slice(-50);
+                const fmt = v => (v === null || v === undefined || isNaN(Number(v)) ? '' : Number(v).toFixed(3));
+                statsTableBody.innerHTML = recent.map(r => {
+                    const t = (r.timestamp || r.computed_at || '').toString().replace('T',' ').slice(0,19);
+                    return `<tr>
+                        <td style="padding:2px 4px; border-bottom:1px solid #020617;">${t}</td>
+                        <td style="padding:2px 4px; border-bottom:1px solid #020617;">${fmt(r.z_score)}</td>
+                        <td style="padding:2px 4px; border-bottom:1px solid #020617;">${fmt(r.current_spread ?? r.spread)}</td>
+                        <td style="padding:2px 4px; border-bottom:1px solid #020617;">${fmt(r.hedge_ratio)}</td>
+                        <td style="padding:2px 4px; border-bottom:1px solid #020617;">${fmt(r.correlation)}</td>
+                        <td style="padding:2px 4px; border-bottom:1px solid #020617;">${r.signal || ''}</td>
+                    </tr>`;
+                }).join('');
+            } catch (err) {
+                console.error(err);
+                showStatus(`Error loading analytics data: ${err.message}`, true);
+            }
+        }
+
+        async function saveAlertRule() {
+            const th = Number(alertThresholdEl.value || 2);
+            try {
+                const res = await fetch('/api/alerts/rules', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({pair: 'BTCUSDT_ETHUSDT', metric: 'z_score', op: '>', threshold: th})
+                });
+                const rule = await res.json();
+                saveAlertBtn.textContent = 'Update';
+                showStatus(`Alert saved: z_score > ${th}`);
+                loadAlertEvents();
+            } catch (e) {
+                console.error(e);
+                showStatus('Error saving alert rule', true);
+            }
+        }
+
+        async function loadAlertEvents() {
+            try {
+                const res = await fetch('/api/alerts/events?pair=BTCUSDT_ETHUSDT&limit=2');
+                const rows = await res.json();
+                if (!Array.isArray(rows) || rows.length === 0) {
+                    alertListEl.textContent = 'No alert triggers yet.';
+                    return;
+                }
+                alertListEl.textContent = rows.map(r => {
+                    return `${r.timestamp} | ${r.metric} ${r.op} ${r.threshold} → ${r.value.toFixed ? r.value.toFixed(2) : r.value} (${r.signal})`;
+                }).join('\n');
+            } catch (e) {
+                console.error(e);
+                alertListEl.textContent = 'Error loading alerts';
+            }
+        }
+
+        function wireDownloads() {
+            document.getElementById('downloadOhlcv').onclick = () => {
+                window.location = '/api/export/ohlcv?symbol=BTCUSDT&timeframe=1m&limit=1000';
+            };
+            document.getElementById('downloadAnalytics').onclick = () => {
+                window.location = '/api/export/analytics?pair=BTCUSDT_ETHUSDT&limit=1000';
+            };
+        }
+
+        function refreshAll() {
+            loadPriceAndVolume();
+            loadAnalytics();
+            loadAlertEvents();
+        }
+
+        saveAlertBtn.onclick = saveAlertRule;
+        wireDownloads();
+        refreshAll();
+        setInterval(refreshAll, 5000);
+    </script>
+</body>
+</html>
